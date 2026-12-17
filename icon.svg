@@ -12,11 +12,7 @@
   <rect width="512" height="512" rx="112" fill="url(#bg)"/>
   <rect x="28" y="28" width="456" height="456" rx="88" fill="none" stroke="url(#gold)" stroke-width="5" opacity="0.72"/>
   <rect x="44" y="44" width="424" height="424" rx="74" fill="none" stroke="url(#gold)" stroke-width="2.5" opacity="0.38"/>
-  <g transform="translate(256, 232)" fill="url(#gold)">
-    <path d="M0-112L24-30L112 0L24 30L0 112L-24 30L-112 0L-24-30Z" opacity="0.95"/>
-    <path d="M0-78L18-22L78 0L18 22L0 78L-18 22L-78 0L-18-22Z" transform="rotate(45)" opacity="0.65"/>
-    <circle r="24" fill="#110d08"/>
-    <circle r="11" fill="url(#gold)"/>
-  </g>
-  <text x="256" y="405" text-anchor="middle" font-family="serif" font-size="44" font-weight="700" fill="url(#gold)">صدقة جارية</text>
+  <circle cx="256" cy="222" r="118" fill="none" stroke="url(#gold)" stroke-width="3" opacity="0.4"/>
+  <text x="256" y="276" text-anchor="middle" font-family="'Amiri', 'Traditional Arabic', serif" font-size="210" font-weight="700" fill="url(#gold)">ع</text>
+  <text x="256" y="416" text-anchor="middle" font-family="'Tajawal', 'Traditional Arabic', sans-serif" font-size="40" font-weight="700" fill="url(#gold)" opacity="0.92">صدقة جارية</text>
 </svg>
