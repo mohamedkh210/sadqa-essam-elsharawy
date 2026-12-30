@@ -1,7 +1,8 @@
-const CACHE_NAME = 'sadqa-essam-v7';
+const CACHE_NAME = 'sadqa-essam-v8';
 const ASSETS = [
   './',
   './index.html',
+  './mp4-muxer.min.js',
   './manifest.json',
   './icon.svg',
   './icon-192.png',

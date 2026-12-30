@@ -1454,6 +1454,7 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
+  <script src="./mp4-muxer.min.js"></script>
   <script>
     const DUAS = [
       'اللَّهُمَّ اغْفِرْ لِعِصَام نَصْر الشَّعْرَاوِي، وَارْحَمْهُ، وَعَافِهِ، وَاعْفُ عَنْهُ، وَأَكْرِمْ نُزُلَهُ، وَوَسِّعْ مُدْخَلَهُ، وَاغْسِلْهُ بِالْمَاءِ وَالثَّلْجِ وَالْبَرَدِ، وَنَقِّهِ مِنَ الْخَطَايَا كَمَا يُنَقَّى الثَّوْبُ الْأَبْيَضُ مِنَ الدَّنَسِ.',
@@ -3444,6 +3445,13 @@
         activeJob = null;
         try { job.abortController.abort(); } catch (e) {}
         if (job.rafId) cancelAnimationFrame(job.rafId);
+        if (job.intervalId) clearInterval(job.intervalId);
+        if (job.videoEncoder) {
+          try { if (job.videoEncoder.state !== 'closed') job.videoEncoder.close(); } catch (e) {}
+        }
+        if (job.audioEncoder) {
+          try { if (job.audioEncoder.state !== 'closed') job.audioEncoder.close(); } catch (e) {}
+        }
         if (job.sources) {
           job.sources.forEach(src => { try { src.stop(); } catch (e) {} });
         }
@@ -3569,126 +3577,321 @@
           canvas.height = H;
           const ctx = canvas.getContext('2d');
 
-          const dest = audioCtx.createMediaStreamDestination();
-          const canvasStream = canvas.captureStream(30);
-          const combinedStream = new MediaStream([
-            ...canvasStream.getVideoTracks(),
-            ...dest.stream.getAudioTracks()
-          ]);
-
-          const { mimeType, ext } = pickRecorderMime();
-          const recOpts = { videoBitsPerSecond: is1080 ? 6000000 : 4200000 };
-          if (mimeType) recOpts.mimeType = mimeType;
-
-          const chunks = [];
-          const recorder = new MediaRecorder(combinedStream, recOpts);
-          activeJob.recorder = recorder;
-
-          const stoppedPromise = new Promise(resolve => {
-            recorder.onstop = () => resolve();
-          });
-          recorder.ondataavailable = e => {
-            if (e.data && e.data.size > 0) chunks.push(e.data);
-          };
-
-          // Draw initial frame before starting recorder (full opacity so thumbnail shows verse)
-          drawFrame(ctx, W, H, {
-            dayAndDate,
-            surahNumber: sItem.surah,
-            surahName: sItem.name,
-            verseText: segments[0].text,
-            ayahNumber: segments[0].isBasmala ? null : segments[0].ayah,
-            isBasmala: segments[0].isBasmala,
-            progress: 0,
-            elapsedSec: 0,
-            remainingSec: totalAudioSec,
-            verseAlpha: 1,
-            verseYOffset: 0
-          });
-
-          recorder.start(250);
-          const startCtxTime = audioCtx.currentTime + 0.08;
-
-          // Schedule all audio buffers sample-accurately
-          const monitorAudio = monitorChk.checked;
-          segments.forEach(seg => {
-            const src = audioCtx.createBufferSource();
-            src.buffer = seg.buffer;
-            src.connect(dest);
-            if (monitorAudio) src.connect(audioCtx.destination);
-            src.start(startCtxTime + seg.start);
-            activeJob.sources.push(src);
-          });
-
-          statusEl.textContent = `جاري تسجيل الفيديو (${fmtTime(totalAudioSec)})... لا تغلق النافذة.`;
-
-          await new Promise(resolve => {
-            function tick() {
-              if (!activeJob || abortController.signal.aborted) {
-                resolve();
-                return;
+          function drawAtTime(elapsed) {
+            const clampedAudio = Math.min(totalAudioSec, Math.max(0, elapsed));
+            let curIdx = segments.length - 1;
+            for (let idx = 0; idx < segments.length; idx++) {
+              if (elapsed < segments[idx].end) {
+                curIdx = idx;
+                break;
               }
-              const elapsed = Math.max(0, audioCtx.currentTime - startCtxTime);
-              const clampedAudio = Math.min(totalAudioSec, elapsed);
+            }
+            const curSeg = segments[curIdx];
+            const localT = Math.max(0, elapsed - curSeg.start);
+            const segLen = curSeg.end - curSeg.start;
+            const fadeIn = curIdx === 0 ? 1 : Math.min(1, localT / 0.42);
+            const fadeOut = Math.min(1, Math.max(0, (segLen - localT) / 0.35));
+            const verseAlpha = Math.min(fadeIn, fadeOut);
+            const verseYOffset = (1 - fadeIn) * 10;
 
-              // Find current segment
-              let curIdx = segments.length - 1;
-              for (let idx = 0; idx < segments.length; idx++) {
-                if (elapsed < segments[idx].end) {
-                  curIdx = idx;
+            let outroAlpha = 1;
+            if (elapsed > totalAudioSec) {
+              outroAlpha = Math.max(0, 1 - (elapsed - totalAudioSec) / outroSec);
+            }
+
+            drawFrame(ctx, W, H, {
+              dayAndDate,
+              surahNumber: sItem.surah,
+              surahName: sItem.name,
+              verseText: curSeg.text,
+              ayahNumber: curSeg.isBasmala ? null : curSeg.ayah,
+              isBasmala: curSeg.isBasmala,
+              progress: clampedAudio / Math.max(0.1, totalAudioSec),
+              elapsedSec: clampedAudio,
+              remainingSec: Math.max(0, totalAudioSec - clampedAudio),
+              verseAlpha,
+              verseYOffset,
+              outroAlpha
+            });
+            return { curSeg, clampedAudio };
+          }
+
+          async function tryWebCodecsMp4() {
+            if (
+              typeof VideoEncoder === 'undefined' ||
+              typeof AudioEncoder === 'undefined' ||
+              typeof VideoFrame === 'undefined' ||
+              typeof AudioData === 'undefined' ||
+              typeof Mp4Muxer === 'undefined' ||
+              typeof OfflineAudioContext === 'undefined'
+            ) {
+              return null;
+            }
+
+            const fps = 30;
+            const videoBitrate = is1080 ? 5000000 : 3200000;
+            const vCodecs = is1080
+              ? ['avc1.640028', 'avc1.4d0028', 'avc1.420028']
+              : ['avc1.64001f', 'avc1.4d001f', 'avc1.42001f'];
+
+            let chosenVCodec = null;
+            for (const c of vCodecs) {
+              try {
+                const sup = await VideoEncoder.isConfigSupported({
+                  codec: c,
+                  width: W,
+                  height: H,
+                  bitrate: videoBitrate,
+                  framerate: fps
+                });
+                if (sup && sup.supported) {
+                  chosenVCodec = c;
                   break;
                 }
-              }
-              const curSeg = segments[curIdx];
-
-              const localT = Math.max(0, elapsed - curSeg.start);
-              const segLen = curSeg.end - curSeg.start;
-              const fadeIn = curIdx === 0 ? 1 : Math.min(1, localT / 0.42);
-              const fadeOut = Math.min(1, Math.max(0, (segLen - localT) / 0.35));
-              const verseAlpha = Math.min(fadeIn, fadeOut);
-              const verseYOffset = (1 - fadeIn) * 10;
-
-              let outroAlpha = 1;
-              if (elapsed > totalAudioSec) {
-                outroAlpha = Math.max(0, 1 - (elapsed - totalAudioSec) / outroSec);
-              }
-
-              drawFrame(ctx, W, H, {
-                dayAndDate,
-                surahNumber: sItem.surah,
-                surahName: sItem.name,
-                verseText: curSeg.text,
-                ayahNumber: curSeg.isBasmala ? null : curSeg.ayah,
-                isBasmala: curSeg.isBasmala,
-                progress: clampedAudio / Math.max(0.1, totalAudioSec),
-                elapsedSec: clampedAudio,
-                remainingSec: Math.max(0, totalAudioSec - clampedAudio),
-                verseAlpha,
-                verseYOffset,
-                outroAlpha
-              });
-
-              const pctTotal = Math.min(100, Math.round(36 + (elapsed / totalDurationSec) * 64));
-              progressFill.style.width = `${pctTotal}%`;
-              const ayahLabel = curSeg.isBasmala ? 'البسملة' : `آية ${toArabicDigits(curSeg.ayah)}`;
-              statusEl.textContent = `جاري التسجيل · ${ayahLabel} (${fmtTime(clampedAudio)} / ${fmtTime(totalAudioSec)})`;
-
-              if (elapsed >= totalDurationSec) {
-                resolve();
-                return;
-              }
-              activeJob.rafId = requestAnimationFrame(tick);
+              } catch (e) {}
             }
-            activeJob.rafId = requestAnimationFrame(tick);
-          });
+            if (!chosenVCodec) return null;
+
+            const sampleRate = 44100;
+            const channels = 2;
+            const aCandidates = [
+              { webCodecs: 'mp4a.40.2', muxer: 'aac', bitrate: 128000 },
+              { webCodecs: 'opus', muxer: 'opus', bitrate: 128000 }
+            ];
+            let chosenACodec = null;
+            for (const ac of aCandidates) {
+              try {
+                const sup = await AudioEncoder.isConfigSupported({
+                  codec: ac.webCodecs,
+                  sampleRate,
+                  numberOfChannels: channels,
+                  bitrate: ac.bitrate
+                });
+                if (sup && sup.supported) {
+                  chosenACodec = ac;
+                  break;
+                }
+              } catch (e) {}
+            }
+            if (!chosenACodec) return null;
+
+            // 1. Mix all ayah audio buffers into one exact-length stereo AudioBuffer
+            statusEl.textContent = 'جاري تجهيز ودمج الصوت...';
+            const totalSamples = Math.ceil(totalDurationSec * sampleRate);
+            const offlineCtx = new OfflineAudioContext(channels, totalSamples, sampleRate);
+            segments.forEach(seg => {
+              const src = offlineCtx.createBufferSource();
+              src.buffer = seg.buffer;
+              src.connect(offlineCtx.destination);
+              src.start(seg.start);
+            });
+            const mixedBuffer = await offlineCtx.startRendering();
+            if (abortController.signal.aborted) return null;
+
+            // 2. Setup Mp4Muxer (fast-start non-fragmented MP4 with exact duration header)
+            const target = new Mp4Muxer.ArrayBufferTarget();
+            const muxer = new Mp4Muxer.Muxer({
+              target,
+              video: { codec: 'avc', width: W, height: H },
+              audio: { codec: chosenACodec.muxer, numberOfChannels: channels, sampleRate },
+              fastStart: 'in-memory',
+              firstTimestampBehavior: 'offset'
+            });
+
+            let encoderError = null;
+            const videoEncoder = new VideoEncoder({
+              output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+              error: e => { encoderError = e; }
+            });
+            const audioEncoder = new AudioEncoder({
+              output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+              error: e => { encoderError = e; }
+            });
+            activeJob.videoEncoder = videoEncoder;
+            activeJob.audioEncoder = audioEncoder;
+
+            videoEncoder.configure({
+              codec: chosenVCodec,
+              width: W,
+              height: H,
+              bitrate: videoBitrate,
+              framerate: fps
+            });
+            audioEncoder.configure({
+              codec: chosenACodec.webCodecs,
+              sampleRate,
+              numberOfChannels: channels,
+              bitrate: chosenACodec.bitrate
+            });
+
+            // 3. Encode full stereo audio track cleanly in 1024-frame blocks
+            statusEl.textContent = 'جاري ترميز الصوت...';
+            const ch0 = mixedBuffer.getChannelData(0);
+            const ch1 = mixedBuffer.numberOfChannels > 1 ? mixedBuffer.getChannelData(1) : ch0;
+            const blockSize = 1024;
+            for (let offset = 0; offset < mixedBuffer.length; offset += blockSize) {
+              if (abortController.signal.aborted || encoderError) break;
+              const frames = Math.min(blockSize, mixedBuffer.length - offset);
+              const planar = new Float32Array(frames * channels);
+              planar.set(ch0.subarray(offset, offset + frames), 0);
+              planar.set(ch1.subarray(offset, offset + frames), frames);
+              const audioData = new AudioData({
+                format: 'f32-planar',
+                sampleRate,
+                numberOfFrames: frames,
+                numberOfChannels: channels,
+                timestamp: Math.round((offset / sampleRate) * 1000000),
+                data: planar
+              });
+              audioEncoder.encode(audioData);
+              audioData.close();
+              if (audioEncoder.encodeQueueSize > 16) {
+                await new Promise(r => setTimeout(r, 2));
+              }
+            }
+            if (abortController.signal.aborted) return null;
+            if (encoderError) throw encoderError;
+            await audioEncoder.flush();
+
+            // 4. Render & encode every video frame deterministically (fast offline export)
+            const totalFrames = Math.ceil(totalDurationSec * fps);
+            const frameDurUs = Math.round(1000000 / fps);
+            for (let f = 0; f < totalFrames; f++) {
+              if (abortController.signal.aborted || encoderError) break;
+              const elapsed = f / fps;
+              const { curSeg, clampedAudio } = drawAtTime(elapsed);
+
+              const vFrame = new VideoFrame(canvas, {
+                timestamp: Math.round(elapsed * 1000000),
+                duration: frameDurUs
+              });
+              videoEncoder.encode(vFrame, { keyFrame: f % (fps * 2) === 0 });
+              vFrame.close();
+
+              if (videoEncoder.encodeQueueSize > 8) {
+                await new Promise(r => setTimeout(r, 6));
+              }
+              if (f % 10 === 0 || f === totalFrames - 1) {
+                const pct = Math.min(99, Math.round(36 + ((f + 1) / totalFrames) * 63));
+                progressFill.style.width = `${pct}%`;
+                const ayahLabel = curSeg.isBasmala ? 'البسملة' : `آية ${toArabicDigits(curSeg.ayah)}`;
+                statusEl.textContent = `جاري إنشاء الفيديو السريع · ${ayahLabel} (${fmtTime(clampedAudio)} / ${fmtTime(totalAudioSec)})`;
+                await new Promise(r => setTimeout(r, 0));
+              }
+            }
+
+            if (abortController.signal.aborted) return null;
+            if (encoderError) throw encoderError;
+            await videoEncoder.flush();
+            videoEncoder.close();
+            audioEncoder.close();
+            activeJob.videoEncoder = null;
+            activeJob.audioEncoder = null;
+
+            muxer.finalize();
+            return {
+              blob: new Blob([target.buffer], { type: 'video/mp4' }),
+              ext: 'mp4',
+              outType: 'video/mp4'
+            };
+          }
+
+          let result = null;
+          try {
+            result = await tryWebCodecsMp4();
+          } catch (wcErr) {
+            if (abortController.signal.aborted) return;
+            result = null;
+          }
 
           if (abortController.signal.aborted) return;
 
-          if (recorder.state !== 'inactive') recorder.stop();
-          await stoppedPromise;
+          // Fallback to non-timesliced MediaRecorder if WebCodecs is unavailable
+          if (!result) {
+            const dest = audioCtx.createMediaStreamDestination();
+            const canvasStream = canvas.captureStream(30);
+            const combinedStream = new MediaStream([
+              ...canvasStream.getVideoTracks(),
+              ...dest.stream.getAudioTracks()
+            ]);
 
-          const outType = mimeType || 'video/webm';
-          const blob = new Blob(chunks, { type: outType });
+            const { mimeType, ext } = pickRecorderMime();
+            const recOpts = { videoBitsPerSecond: is1080 ? 5000000 : 3500000 };
+            if (mimeType) recOpts.mimeType = mimeType;
+
+            const chunks = [];
+            const recorder = new MediaRecorder(combinedStream, recOpts);
+            activeJob.recorder = recorder;
+
+            const stoppedPromise = new Promise(resolve => {
+              recorder.onstop = () => resolve();
+            });
+            recorder.ondataavailable = e => {
+              if (e.data && e.data.size > 0) chunks.push(e.data);
+            };
+
+            drawAtTime(0);
+
+            // IMPORTANT: start() without timeslice so MP4/WebM writes full duration header
+            recorder.start();
+            const startCtxTime = audioCtx.currentTime + 0.08;
+
+            // Keep AudioContext active on mobile even when monitorAudio is unchecked
+            const keepAliveGain = audioCtx.createGain();
+            keepAliveGain.gain.value = monitorChk.checked ? 1.0 : 0.0001;
+            keepAliveGain.connect(audioCtx.destination);
+
+            segments.forEach(seg => {
+              const src = audioCtx.createBufferSource();
+              src.buffer = seg.buffer;
+              src.connect(dest);
+              src.connect(keepAliveGain);
+              src.start(startCtxTime + seg.start);
+              activeJob.sources.push(src);
+            });
+
+            statusEl.textContent = `جاري تسجيل الفيديو (${fmtTime(totalAudioSec)})... لا تغلق النافذة.`;
+
+            await new Promise(resolve => {
+              const startPerf = performance.now();
+              const timerId = setInterval(() => {
+                if (!activeJob || abortController.signal.aborted) {
+                  clearInterval(timerId);
+                  resolve();
+                  return;
+                }
+                const ctxElapsed = audioCtx.currentTime - startCtxTime;
+                const perfElapsed = (performance.now() - startPerf) / 1000 - 0.08;
+                const elapsed = Math.max(0, ctxElapsed > 0 ? ctxElapsed : perfElapsed);
+                const { curSeg, clampedAudio } = drawAtTime(elapsed);
+
+                const pctTotal = Math.min(100, Math.round(36 + (elapsed / totalDurationSec) * 64));
+                progressFill.style.width = `${pctTotal}%`;
+                const ayahLabel = curSeg.isBasmala ? 'البسملة' : `آية ${toArabicDigits(curSeg.ayah)}`;
+                statusEl.textContent = `جاري التسجيل · ${ayahLabel} (${fmtTime(clampedAudio)} / ${fmtTime(totalAudioSec)})`;
+
+                if (elapsed >= totalDurationSec) {
+                  clearInterval(timerId);
+                  resolve();
+                }
+              }, 33);
+              activeJob.intervalId = timerId;
+            });
+
+            if (abortController.signal.aborted) return;
+
+            if (recorder.state !== 'inactive') recorder.stop();
+            await stoppedPromise;
+
+            const outType = mimeType || 'video/webm';
+            result = {
+              blob: new Blob(chunks, { type: outType }),
+              ext,
+              outType
+            };
+          }
+
+          const { blob, ext, outType } = result;
           if (lastUrl) URL.revokeObjectURL(lastUrl);
           lastBlob = blob;
           lastUrl = URL.createObjectURL(blob);
@@ -3709,7 +3912,7 @@
           }
 
           const sizeMb = (blob.size / (1024 * 1024)).toFixed(1);
-          statusEl.textContent = `✅ تم إنشاء الفيديو بنجاح (${sizeMb} MB) — اضغط «تحميل الفيديو» لحفظه على جهازك.`;
+          statusEl.textContent = `✅ تم إنشاء الفيديو بنجاح (${fmtTime(totalAudioSec)} · ${sizeMb} MB) — اضغط «تحميل الفيديو» لحفظه على جهازك.`;
           showToast('تم إنشاء الفيديو بنجاح');
         } catch (err) {
           if (!abortController.signal.aborted) {
