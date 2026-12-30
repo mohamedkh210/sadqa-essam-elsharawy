@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sadqa-essam-v6';
+const CACHE_NAME = 'sadqa-essam-v7';
 const ASSETS = [
   './',
   './index.html',
